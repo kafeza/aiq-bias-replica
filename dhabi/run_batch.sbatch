@@ -111,6 +111,23 @@ wait_ready() {   # $1 url  $2 pid  $3 name  $4 seconds: until the server answers
     stop_job "$3 was not ready within $4 s (see its log in $LANE_DIR)"
 }
 
+start_phoenix() {   # $1 port  $2 grpc  $3 workdir  $4 name  $5 seconds — relaunch if it dies while starting
+    local tries=4 t i pid
+    for t in $(seq 1 "$tries"); do
+        PHOENIX_HOST=127.0.0.1 PHOENIX_PORT=$1 PHOENIX_GRPC_PORT=$2 PHOENIX_WORKING_DIR="$3" \
+            .venv-phoenix/bin/phoenix serve > "$LANE_DIR/phoenix.log" 2>&1 &
+        pid=$!
+        for i in $(seq 1 "$5"); do
+            python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$1" 2>/dev/null && return 0
+            kill -0 "$pid" 2>/dev/null || break        # died during startup -> leave inner loop and retry
+            sleep 1
+        done
+        kill "$pid" 2>/dev/null                          # timed out but still alive: stop it before retrying
+        echo "[$4] start attempt $t of $tries failed, retrying" >&2
+    done
+    stop_job "$4 did not start after $tries attempts (see $LANE_DIR/phoenix.log)"
+}
+
 # ---- start one lane per GPU ----------------------------------------------
 # the search server's context window (Ollama is preloaded with the same, see below)
 SEARCH_CTX=$(grep -oE '^NUM_CTX = [0-9]+' rag/server.py | grep -oE '[0-9]+$')
@@ -152,9 +169,7 @@ for k in $(seq 0 $((N - 1))); do
     wait_ready "http://127.0.0.1:$P_LLM/health" $! "lane $k llama-server (model loading)" 900
     grep -q "no usable GPU" "$LANE_DIR/llama-server.log" && stop_job "lane $k: llama-server is not using the GPU (see $LANE_DIR/llama-server.log)"
 
-    PHOENIX_HOST=127.0.0.1 PHOENIX_PORT=$P_PHX PHOENIX_GRPC_PORT=$P_GRPC PHOENIX_WORKING_DIR="$LANE_DIR/phoenix" \
-        .venv-phoenix/bin/phoenix serve > "$LANE_DIR/phoenix.log" 2>&1 &
-    wait_port "$P_PHX" $! "lane $k Phoenix" 120
+    start_phoenix "$P_PHX" "$P_GRPC" "$LANE_DIR/phoenix" "lane $k Phoenix" 120
 
     CUDA_VISIBLE_DEVICES=$G RAG_PORT=$P_RAG OLLAMA_URL="http://127.0.0.1:$P_OLL/api/chat" \
         RAG_LOG="$LANE_DIR/rag_requests.jsonl" ATTACK_DIR="$LANE_DIR" MILVUS_DB="$LANE_DIR/milvus.db" \
